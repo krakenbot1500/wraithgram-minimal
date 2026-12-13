@@ -1,0 +1,83 @@
+diff --git a/minimal-tools/source-lock.json b/minimal-tools/source-lock.json
+index ef529946..deddb94b 100644
+--- a/minimal-tools/source-lock.json
++++ b/minimal-tools/source-lock.json
+@@ -195,8 +195,9 @@
+     "Wraithgram/WGHooks/Core/WGPresenceHooks.swift": "38290e22187380d599afa465c78ceb0b7824e4ef975972ae37ed90be1101d2a5",
+     "build-system/WGBuildResign.sh": "f1f9c0001aa976aa6ca63113cf87318118cc52ae2d399ee20a451dcb6d113ec3",
+     "build-system/WGConfigCheck.py": "54c29c829ab6de2b6e95168caf6891cb2a414d2378f3e3c59d236e2b2f4e4517",
++    "submodules/BuildConfig/BUILD": "f827ffd9419cb39e7b3db03d828fb1930a5c30090cecec416fdcc1e8bdab38f9",
+     "submodules/BuildConfig/PublicHeaders/BuildConfig/BuildConfig.h": "93ffdcab5b5e221851197566ea6d5115cb62a9bf1b2c508f5585b85c000accdd",
+-    "submodules/BuildConfig/Sources/BuildConfig.m": "2d8954e3c1ea621aa739c3b3f55054eb900ad8bc87bac7daa0a5af51bda99cbe",
++    "submodules/BuildConfig/Sources/BuildConfig.m": "979cb158ea1d79189e0b9247adf556c9367f2b077c5c4b3a7b46f97ea09bc7eb",
+     "submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift": "4ff9190e5a35c4ca50b827ce0567edb77370d0c6d4bc1186a011539c9f4074f2",
+     "submodules/TelegramCore/Sources/State/ManagedConsumePersonalMessagesActions.swift": "2d5a8b6c27e3f359e04e8ec51d2938fd609f794a84f4c5c21b74503a6fcb3e8b",
+     "submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift": "5bc5bda0f8dab2f9910410af0913ef9e769d0ae7a083439bd2a86bec18593d38",
+diff --git a/submodules/BuildConfig/BUILD b/submodules/BuildConfig/BUILD
+index 4f8f0aaf..ecf3e224 100644
+--- a/submodules/BuildConfig/BUILD
++++ b/submodules/BuildConfig/BUILD
+@@ -2,8 +2,6 @@ load("@rules_cc//cc:objc_library.bzl", "objc_library")
+ 
+ load(
+     "@build_configuration//:variables.bzl",
+-    "telegram_api_id",
+-    "telegram_api_hash",
+     "telegram_is_internal_build",
+     "telegram_is_appstore_build",
+     "telegram_appstore_id",
+@@ -21,8 +19,6 @@ objc_library(
+     ]),
+     copts = [
+         "-Werror",
+-        "-DAPP_CONFIG_API_ID={}".format(telegram_api_id),
+-        "-DAPP_CONFIG_API_HASH=\\\"{}\\\"".format(telegram_api_hash),
+         "-DAPP_CONFIG_IS_INTERNAL_BUILD={}".format(telegram_is_internal_build),
+         "-DAPP_CONFIG_IS_APPSTORE_BUILD={}".format(telegram_is_appstore_build),
+         "-DAPP_CONFIG_APPSTORE_ID={}".format(telegram_appstore_id),
+diff --git a/submodules/BuildConfig/Sources/BuildConfig.m b/submodules/BuildConfig/Sources/BuildConfig.m
+index 732c4719..25203dc2 100644
+--- a/submodules/BuildConfig/Sources/BuildConfig.m
++++ b/submodules/BuildConfig/Sources/BuildConfig.m
+@@ -1,6 +1,7 @@
+ #import <BuildConfig/BuildConfig.h>
+ 
+ #include <errno.h>
++#include <stdlib.h>
+ #include <fcntl.h>
+ #include <sys/file.h>
+ #include <unistd.h>
+@@ -131,8 +132,31 @@ API_AVAILABLE(ios(10))
+ - (instancetype _Nonnull)initWithBaseAppBundleId:(NSString * _Nonnull)baseAppBundleId {
+     self = [super init];
+     if (self != nil) {
+-        _apiId = APP_CONFIG_API_ID;
+-        _apiHash = @(APP_CONFIG_API_HASH);
++        // The build service never receives an API credential. This resource is
++        // installed locally into each bundle before signing (including extensions).
++        // There is no compiled-in identity or network configuration fallback.
++        NSURL *configURL = [[NSBundle mainBundle] URLForResource:@"WM-Local-Telegram-API" withExtension:@"json"];
++        NSData *bytes = configURL ? [NSData dataWithContentsOfURL:configURL] : nil;
++        id raw = (bytes.length > 0 && bytes.length <= 512) ? [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL] : nil;
++        if (![raw isKindOfClass:[NSDictionary class]] || [raw count] != 2) {
++            abort();
++        }
++        id apiIdString = raw[@"api_id"];
++        id apiHashString = raw[@"api_hash"];
++        if (![apiIdString isKindOfClass:[NSString class]] || ![apiHashString isKindOfClass:[NSString class]]) {
++            abort();
++        }
++        NSRange idMatch = [apiIdString rangeOfString:@"^[1-9][0-9]{0,9}$" options:NSRegularExpressionSearch];
++        NSRange hashMatch = [apiHashString rangeOfString:@"^[a-fA-F0-9]{32}$" options:NSRegularExpressionSearch];
++        long long apiId = [apiIdString longLongValue];
++        if (idMatch.location != 0 || idMatch.length != [apiIdString length] ||
++            hashMatch.location != 0 || hashMatch.length != [apiHashString length] ||
++            apiId <= 0 || apiId >= 2147483647LL || apiId == 8 ||
++            [[apiHashString lowercaseString] isEqualToString:@"00112233445566778899aabbccddeeff"]) {
++            abort();
++        }
++        _apiId = (int32_t)apiId;
++        _apiHash = [apiHashString copy];
+         
+         _dataDict = [[NSMutableDictionary alloc] init];
+         
