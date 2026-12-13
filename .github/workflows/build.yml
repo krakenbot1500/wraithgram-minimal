@@ -1,0 +1,117 @@
+name: Wraithgram Minimal build
+on:
+  workflow_dispatch:
+    inputs:
+      smoke_test:
+        description: Compile without Telegram credentials; do not publish an IPA
+        type: boolean
+        default: true
+      bundle_id:
+        description: Explicit bundle ID authorized by the Apple profile
+        required: true
+        type: string
+        default: 'org.wraithgram.minimal.smoke'
+      build_number:
+        description: Positive integer, increase for each update
+        required: true
+        type: string
+        default: '1'
+      include_extensions:
+        description: Include app extensions (each needs appropriate local profiles)
+        type: boolean
+        default: false
+      accept_public_artifact:
+        description: I accept that my Telegram application API configuration is embedded in an artifact that readers of this public repository can download
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event.repository.private == false && (inputs.smoke_test || inputs.accept_public_artifact) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: xcode-27
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: source
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Fetch and verify the audited source patch
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'b88bd656fc0829b960118da94f2695f25bef16d2dca03de28a66462278b38ce0  Wraithgram-Minimal.patch' | shasum -a 256 -c -
+          git init source
+          git -C source remote add origin https://github.com/Wraithgram/ios.git
+          git -C source fetch --depth 1 origin 1bce7ff3844ffac8943c1c264793d92ae1d6ccc1
+          git -C source checkout --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = '1bce7ff3844ffac8943c1c264793d92ae1d6ccc1'
+          git -C source submodule update --init --recursive
+          git -C source apply --check ../Wraithgram-Minimal.patch
+          git -C source apply ../Wraithgram-Minimal.patch
+      - name: Check the source lock and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          ! git submodule status --recursive | grep -Eq '^[-+U]'
+          python3 -B -I minimal-tools/verify.py
+          python3 -B -I minimal-tools/selftest.py
+          xcode=/Applications/Xcode_27.2.app
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          test "$(xcodebuild -version)" = "$(printf 'Xcode 27.2\nBuild version 27B52')"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '27.2'
+          if [[ -L /Applications/Xcode.app || ! -e /Applications/Xcode.app ]]; then
+            sudo ln -sfn "$xcode" /Applications/Xcode.app
+          fi
+      - name: Build with upstream placeholder signing (no personal Apple credentials)
+        shell: bash
+        env:
+          API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          FULL: ${{ inputs.include_extensions }}
+          SMOKE_TEST: ${{ inputs.smoke_test }}
+          WG_BAZEL_CACHE: ''
+          WG_BUILD_LOG: ${{ runner.temp }}/wm-build.log
+        run: |
+          set -euo pipefail
+          trap 'rm -f build-system/wraithgram-configuration.json build-system/wraithgram-configuration-resign.json "$WG_BUILD_LOG"' EXIT
+          if [[ "$SMOKE_TEST" == true ]]; then
+            export API_ID=2147483647 API_HASH=00112233445566778899aabbccddeeff
+            export BUNDLE_ID=org.wraithgram.minimal.smoke
+          fi
+          python3 -B -I minimal-tools/prepare_config.py
+          args=("$BUILD_NUMBER")
+          if [[ "$FULL" != true ]]; then args+=(--disableExtensions); fi
+          if ! build-system/WGBuildResign.sh "${args[@]}" >/dev/null 2>&1; then
+            echo 'Build failed; private build logs were not published.'
+            exit 1
+          fi
+      - name: Remove placeholder signatures and inspect IPA
+        if: inputs.smoke_test == false
+        shell: bash
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          FULL: ${{ inputs.include_extensions }}
+        run: |
+          set -euo pipefail
+          args=(--bundle-id "$BUNDLE_ID")
+          if [[ "$FULL" == true ]]; then args+=(--allow-extensions); fi
+          mkdir -p build-output/delivery
+          out=build-output/delivery/Wraithgram-Minimal-UNSIGNED.ipa
+          python3 -B -I minimal-tools/strip_ipa.py build-output/ipa/Wraithgram-for-resign.ipa "$out" "${args[@]}"
+          python3 -B -I minimal-tools/audit_ipa.py "$out" --unsigned "${args[@]}" > build-output/delivery/IPA-inventory.json
+          (cd build-output/delivery && shasum -a 256 Wraithgram-Minimal-UNSIGNED.ipa > SHA256SUMS.txt)
+          printf 'source_commit=%s\nxcode=27.2 (27B52)\nbazel=9.2.0\nunsigned=true\n' "$GITHUB_SHA" > build-output/delivery/build-info.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.smoke_test == false
+        with:
+          name: Wraithgram-Minimal-UNSIGNED
+          path: source/build-output/delivery/
+          retention-days: 1
+          if-no-files-found: error
