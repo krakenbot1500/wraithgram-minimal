@@ -30,7 +30,7 @@ jobs:
   build:
     if: github.event.repository.private == false && (inputs.smoke_test || inputs.accept_public_artifact) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: xcode-27
-    timeout-minutes: 120
+    timeout-minutes: 350
     defaults:
       run:
         working-directory: source
@@ -70,8 +70,8 @@ jobs:
       - name: Build with upstream placeholder signing (no personal Apple credentials)
         shell: bash
         env:
-          API_ID: ${{ secrets.TELEGRAM_API_ID }}
-          API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          API_ID: ${{ !inputs.smoke_test && secrets.TELEGRAM_API_ID || '' }}
+          API_HASH: ${{ !inputs.smoke_test && secrets.TELEGRAM_API_HASH || '' }}
           BUNDLE_ID: ${{ inputs.bundle_id }}
           BUILD_NUMBER: ${{ inputs.build_number }}
           FULL: ${{ inputs.include_extensions }}
@@ -80,26 +80,86 @@ jobs:
           WG_BUILD_LOG: ${{ runner.temp }}/wm-build.log
         run: |
           set -euo pipefail
-          trap 'rm -f build-system/wraithgram-configuration.json build-system/wraithgram-configuration-resign.json "$WG_BUILD_LOG"' EXIT
+          log_pid=''
+          cleanup() {
+            if [[ -n "$log_pid" ]]; then kill "$log_pid" 2>/dev/null || true; wait "$log_pid" 2>/dev/null || true; fi
+            rm -f build-system/wraithgram-configuration.json build-system/wraithgram-configuration-resign.json "$WG_BUILD_LOG"
+          }
+          trap cleanup EXIT
           if [[ "$SMOKE_TEST" == true ]]; then
             export API_ID=2147483647 API_HASH=00112233445566778899aabbccddeeff
             export BUNDLE_ID=org.wraithgram.minimal.smoke
           fi
           python3 -B -I minimal-tools/prepare_config.py
+          echo 'Configuration validated; starting the pinned release build.'
           args=("$BUILD_NUMBER")
           if [[ "$FULL" != true ]]; then args+=(--disableExtensions); fi
-          if ! build-system/WGBuildResign.sh "${args[@]}" >/dev/null 2>&1; then
-            echo 'Build failed; private build logs were not published.'
-            exit 1
+          if [[ "$SMOKE_TEST" == true ]]; then
+            touch "$WG_BUILD_LOG"
+            python3 -u - "$WG_BUILD_LOG" <<'PY' &
+          import re, shutil, sys, time
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          done = path.with_suffix(".done")
+          labels = {
+              "no space left on device": "disk full",
+              "out of memory": "out of memory",
+              "could not resolve host": "network DNS failure",
+              "failed to download": "dependency download failure",
+              "checksum was": "dependency checksum failure",
+              "error: emit-module command failed": "Swift emit-module failure",
+              "compilation failed": "compilation failure",
+              "linker command failed": "linker failure",
+              "code sign error": "code signing failure",
+              "build ok:": "IPA packaged",
+          }
+          progress = "pending"
+          issues = set()
+          def collect(data):
+              global progress
+              for match in re.finditer(rb"\[\s*([0-9,]+)\s*/\s*([0-9,]+)\]", data):
+                  progress = match[1].decode() + "/" + match[2].decode()
+              lowered = data.lower()
+              for needle, label in labels.items():
+                  if needle.encode() in lowered:
+                      issues.add(label)
+          def report(log, started):
+              collect(log.read(32 * 1024 * 1024))
+              free = shutil.disk_usage(".").free // (1024 ** 3)
+              print(f"Bazel actions {progress}; elapsed {(time.monotonic() - started) // 60:.0f} min; disk {free} GiB free; signals: {', '.join(sorted(issues)) or 'none'}")
+          started = time.monotonic()
+          next_report = started
+          with path.open("rb") as log:
+              while not done.exists():
+                  if time.monotonic() >= next_report:
+                      report(log, started)
+                      next_report = time.monotonic() + 120
+                  time.sleep(2)
+              report(log, started)
+          PY
+            log_pid=$!
           fi
+          build_status=0
+          build-system/WGBuildResign.sh "${args[@]}" >/dev/null 2>&1 || build_status=$?
+          if [[ "$SMOKE_TEST" == true ]]; then
+            touch "${WG_BUILD_LOG%.log}.done"
+            wait "$log_pid" || true
+            log_pid=''
+          fi
+          if [[ "$build_status" != 0 ]]; then
+            echo "Build failed with exit code $build_status. Raw logs were not published."
+            exit "$build_status"
+          fi
+          echo 'Build produced an IPA; package checks are next.'
       - name: Remove placeholder signatures and inspect IPA
-        if: inputs.smoke_test == false
         shell: bash
         env:
           BUNDLE_ID: ${{ inputs.bundle_id }}
           FULL: ${{ inputs.include_extensions }}
+          SMOKE_TEST: ${{ inputs.smoke_test }}
         run: |
           set -euo pipefail
+          if [[ "$SMOKE_TEST" == true ]]; then BUNDLE_ID=org.wraithgram.minimal.smoke; fi
           args=(--bundle-id "$BUNDLE_ID")
           if [[ "$FULL" == true ]]; then args+=(--allow-extensions); fi
           mkdir -p build-output/delivery
@@ -115,3 +175,4 @@ jobs:
           path: source/build-output/delivery/
           retention-days: 1
           if-no-files-found: error
+
