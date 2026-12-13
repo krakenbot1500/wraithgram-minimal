@@ -1,0 +1,218 @@
+name: Wraithgram Minimal - local activation
+on:
+  workflow_dispatch:
+    inputs:
+      smoke_test:
+        description: Compile and inspect only; do not publish or save a cache
+        type: boolean
+        default: true
+      bundle_id:
+        description: Explicit bundle ID authorized by the Apple profile
+        required: true
+        type: string
+        default: 'org.wraithgram.minimal.smoke'
+      build_number:
+        description: Positive integer, increase for each update
+        required: true
+        type: string
+        default: '1'
+      include_extensions:
+        description: Include app extensions (each needs appropriate local profiles)
+        type: boolean
+        default: false
+      accept_public_artifact:
+        description: Publish only an inert unsigned template after verifying no paid storage
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event.repository.private == false && (inputs.smoke_test || inputs.accept_public_artifact) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: xcode-27
+    timeout-minutes: 350
+    concurrency:
+      group: wraith-local-activation
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: source
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Fetch and verify the audited source patch
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'b88bd656fc0829b960118da94f2695f25bef16d2dca03de28a66462278b38ce0  Wraithgram-Minimal.patch' | shasum -a 256 -c -
+          git init source
+          git -C source remote add origin https://github.com/Wraithgram/ios.git
+          git -C source fetch --depth 1 origin 1bce7ff3844ffac8943c1c264793d92ae1d6ccc1
+          git -C source checkout --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = '1bce7ff3844ffac8943c1c264793d92ae1d6ccc1'
+          git -C source submodule update --init --recursive
+          git -C source apply --check ../Wraithgram-Minimal.patch
+          git -C source apply ../Wraithgram-Minimal.patch
+          echo '260b1795e203a8e56d1c94179f052c691cd02d2b24a5683a32f42fe3bc81c33e  Wraithgram-Local-API.patch' | shasum -a 256 -c -
+          git -C source apply --check ../Wraithgram-Local-API.patch
+          git -C source apply ../Wraithgram-Local-API.patch
+      - name: Check the source lock and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          ! git submodule status --recursive | grep -Eq '^[-+U]'
+          python3 -B -I minimal-tools/verify.py
+          python3 -B -I minimal-tools/selftest.py
+          xcode=/Applications/Xcode_27.2.app
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          test "$(xcodebuild -version)" = "$(printf 'Xcode 27.2\nBuild version 27B52')"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '27.2'
+          if [[ -L /Applications/Xcode.app || ! -e /Applications/Xcode.app ]]; then
+            sudo ln -sfn "$xcode" /Applications/Xcode.app
+          fi
+      - name: Restore bounded local Bazel disk cache (public inputs only)
+        id: bazel-cache
+        if: inputs.smoke_test == false
+        uses: actions/cache/restore@2c8a9bd7457de244a408f35966fab2fb45fda9c8
+        with:
+          path: ${{ runner.temp }}/wm-bazel-cache
+          key: wm-public-v1-macos-arm64-xcode27.2-bazel9.2-${{ inputs.include_extensions }}-${{ github.sha }}-${{ github.run_id }}
+          restore-keys: wm-public-v1-macos-arm64-xcode27.2-bazel9.2-${{ inputs.include_extensions }}-
+      - name: Build without user credentials
+        shell: bash
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          FULL: ${{ inputs.include_extensions }}
+          SMOKE_TEST: ${{ inputs.smoke_test }}
+          PUBLIC_CACHE: ${{ runner.temp }}/wm-bazel-cache
+          WG_BAZEL_CACHE: ''
+          WG_BUILD_LOG: ${{ runner.temp }}/wm-build.log
+        run: |
+          set -euo pipefail
+          log_pid=''
+          cleanup() {
+            if [[ -n "$log_pid" ]]; then kill "$log_pid" 2>/dev/null || true; wait "$log_pid" 2>/dev/null || true; fi
+            rm -f build-system/wraithgram-configuration.json build-system/wraithgram-configuration-resign.json "$WG_BUILD_LOG"
+          }
+          trap cleanup EXIT
+          export API_ID=2147483647 API_HASH=00112233445566778899aabbccddeeff
+          if [[ "$SMOKE_TEST" == true ]]; then
+            export BUNDLE_ID=org.wraithgram.minimal.smoke
+          else
+            export WG_BAZEL_CACHE="$PUBLIC_CACHE"
+            # Limit public output cache and leave space for linking.
+            printf '\nbuild --disk_cache_gc_max_size=3G\n' >> "$HOME/.bazelrc"
+          fi
+          python3 -B -I minimal-tools/prepare_config.py
+          echo 'Configuration validated; starting the pinned release build.'
+          args=("$BUILD_NUMBER")
+          if [[ "$FULL" != true ]]; then args+=(--disableExtensions); fi
+          if [[ -n "$WG_BUILD_LOG" ]]; then
+            touch "$WG_BUILD_LOG"
+            python3 -u - "$WG_BUILD_LOG" <<'PY' &
+          import re, shutil, sys, time
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          done = path.with_suffix(".done")
+          labels = {
+              "no space left on device": "disk full",
+              "out of memory": "out of memory",
+              "could not resolve host": "network DNS failure",
+              "failed to download": "dependency download failure",
+              "checksum was": "dependency checksum failure",
+              "error: emit-module command failed": "Swift emit-module failure",
+              "compilation failed": "compilation failure",
+              "linker command failed": "linker failure",
+              "code sign error": "code signing failure",
+              "build ok:": "IPA packaged",
+          }
+          progress = "pending"
+          issues = set()
+          def collect(data):
+              global progress
+              for match in re.finditer(rb"\[\s*([0-9,]+)\s*/\s*([0-9,]+)\]", data):
+                  progress = match[1].decode() + "/" + match[2].decode()
+              lowered = data.lower()
+              for needle, label in labels.items():
+                  if needle.encode() in lowered:
+                      issues.add(label)
+          def report(log, started):
+              collect(log.read(32 * 1024 * 1024))
+              free = shutil.disk_usage(".").free // (1024 ** 3)
+              print(f"Bazel actions {progress}; elapsed {(time.monotonic() - started) // 60:.0f} min; disk {free} GiB free; signals: {', '.join(sorted(issues)) or 'none'}")
+          started = time.monotonic()
+          next_report = started
+          with path.open("rb") as log:
+              while not done.exists():
+                  if time.monotonic() >= next_report:
+                      report(log, started)
+                      next_report = time.monotonic() + 120
+                  time.sleep(2)
+              report(log, started)
+          PY
+            log_pid=$!
+          fi
+          build_status=0
+          build-system/WGBuildResign.sh "${args[@]}" >/dev/null 2>&1 || build_status=$?
+          if [[ -n "$log_pid" ]]; then
+            touch "${WG_BUILD_LOG%.log}.done"
+            wait "$log_pid" || true
+            log_pid=''
+          fi
+          if [[ "$build_status" != 0 ]]; then
+            echo "Build failed with exit code $build_status. Raw logs were not published."
+            exit "$build_status"
+          fi
+          echo 'Build produced an IPA; package checks are next.'
+      - name: Remove placeholder signatures and inspect IPA
+        shell: bash
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          FULL: ${{ inputs.include_extensions }}
+          SMOKE_TEST: ${{ inputs.smoke_test }}
+        run: |
+          set -euo pipefail
+          if [[ "$SMOKE_TEST" == true ]]; then BUNDLE_ID=org.wraithgram.minimal.smoke; fi
+          args=(--bundle-id "$BUNDLE_ID")
+          if [[ "$FULL" == true ]]; then args+=(--allow-extensions); fi
+          mkdir -p build-output/delivery
+          out=build-output/delivery/Wraithgram-Minimal-UNSIGNED.ipa
+          python3 -B -I minimal-tools/strip_ipa.py build-output/ipa/Wraithgram-for-resign.ipa "$out" "${args[@]}"
+          python3 -B -I minimal-tools/audit_ipa.py "$out" --unsigned "${args[@]}" > build-output/delivery/IPA-inventory.json
+          if zipinfo -1 "$out" | grep -q 'WM-Local-Telegram-API.json'; then
+            echo 'Refusing a bundle that already contains personal configuration.'
+            exit 1
+          fi
+          (cd build-output/delivery && shasum -a 256 Wraithgram-Minimal-UNSIGNED.ipa > SHA256SUMS.txt)
+          cat build-output/delivery/SHA256SUMS.txt
+          if [[ "$SMOKE_TEST" != true ]]; then
+            test "$(du -sk build-output/delivery | cut -f1)" -le 400000
+          fi
+          printf 'source_commit=%s\nxcode=27.2 (27B52)\nbazel=9.2.0\nunsigned=true\n' "$GITHUB_SHA" > build-output/delivery/build-info.txt
+      - name: Check cache size before saving
+        id: cache-size
+        if: inputs.smoke_test == false
+        run: |
+          set -euo pipefail
+          usage="$(du -sk "${RUNNER_TEMP}/wm-bazel-cache" | cut -f1)"
+          if [[ "$usage" =~ ^[0-9]+$ && "$usage" -le 3200000 ]]; then
+            echo 'within_bound=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save public Bazel cache
+        if: inputs.smoke_test == false && steps.cache-size.outputs.within_bound == 'true'
+        uses: actions/cache/save@2c8a9bd7457de244a408f35966fab2fb45fda9c8
+        with:
+          path: ${{ runner.temp }}/wm-bazel-cache
+          key: ${{ steps.bazel-cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.smoke_test == false
+        with:
+          name: Wraithgram-Minimal-UNSIGNED-TEMPLATE
+          path: source/build-output/delivery/
+          retention-days: 1
+          if-no-files-found: error
+
