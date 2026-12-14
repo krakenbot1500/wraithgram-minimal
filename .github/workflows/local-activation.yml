@@ -20,6 +20,10 @@ on:
         description: Include app extensions (each needs appropriate local profiles)
         type: boolean
         default: false
+      enable_bazel_cache:
+        description: Experimental Bazel disk cache (leave off for production until verified)
+        type: boolean
+        default: false
       accept_public_artifact:
         description: Publish only an inert unsigned template after verifying no paid storage
         type: boolean
@@ -75,7 +79,7 @@ jobs:
           fi
       - name: Restore bounded local Bazel disk cache (public inputs only)
         id: bazel-cache
-        if: inputs.smoke_test == false
+        if: inputs.smoke_test == false && inputs.enable_bazel_cache
         uses: actions/cache/restore@2c8a9bd7457de244a408f35966fab2fb45fda9c8
         with:
           path: ${{ runner.temp }}/wm-bazel-cache
@@ -88,6 +92,7 @@ jobs:
           BUILD_NUMBER: ${{ inputs.build_number }}
           FULL: ${{ inputs.include_extensions }}
           SMOKE_TEST: ${{ inputs.smoke_test }}
+          ENABLE_BAZEL_CACHE: ${{ inputs.enable_bazel_cache }}
           PUBLIC_CACHE: ${{ runner.temp }}/wm-bazel-cache
           WG_BAZEL_CACHE: ''
           WG_BUILD_LOG: ${{ runner.temp }}/wm-build.log
@@ -102,7 +107,8 @@ jobs:
           export API_ID=2147483647 API_HASH=00112233445566778899aabbccddeeff
           if [[ "$SMOKE_TEST" == true ]]; then
             export BUNDLE_ID=org.wraithgram.minimal.smoke
-          else
+          elif [[ "$ENABLE_BAZEL_CACHE" == true ]]; then
+            mkdir -p "$PUBLIC_CACHE"
             export WG_BAZEL_CACHE="$PUBLIC_CACHE"
             # Limit public output cache and leave space for linking.
             printf '\nbuild --disk_cache_gc_max_size=3G\n' >> "$HOME/.bazelrc"
@@ -156,8 +162,34 @@ jobs:
           PY
             log_pid=$!
           fi
+          driver_log="${WG_BUILD_LOG%.log}-driver.log"
           build_status=0
-          build-system/WGBuildResign.sh "${args[@]}" >/dev/null 2>&1 || build_status=$?
+          build-system/WGBuildResign.sh "${args[@]}" >"$driver_log" 2>&1 || build_status=$?
+          if [[ "$build_status" != 0 ]]; then
+            python3 - "$driver_log" "$WG_BUILD_LOG" <<'PY'
+          import pathlib, sys
+          markers = {
+              "unrecognized option": "Bazel rejected an option",
+              "unrecognized arguments": "the build driver rejected an argument",
+              "not a valid size": "Bazel rejected a cache size",
+              "no space left on device": "runner disk was full",
+              "failed to download": "dependency download failed",
+              "could not resolve host": "DNS lookup failed",
+              "bundle id": "the driver reported a bundle ID issue",
+              "could not import": "test signing identity import failed",
+              "code sign error": "test signing failed",
+              "no such file or directory": "a required file was missing",
+              "linker command failed": "linking failed",
+              "emit-module command failed": "Swift module compilation failed",
+          }
+          logs = [(p.name, p.read_text(errors="replace").lower()) for target in sys.argv[1:] if (p := pathlib.Path(target)).is_file()]
+          issues = {hint for _, log in logs for line in log.splitlines()
+                    if any(w in line for w in ("error", "failed", "unrecognized"))
+                    for phrase, hint in markers.items() if phrase in line}
+          print("Failure category: " + ("; ".join(sorted(issues)) if issues else "not identified; no raw output released"))
+          PY
+          fi
+          rm -f "$driver_log"
           if [[ -n "$log_pid" ]]; then
             touch "${WG_BUILD_LOG%.log}.done"
             wait "$log_pid" || true
@@ -183,7 +215,7 @@ jobs:
           out=build-output/delivery/Wraithgram-Minimal-UNSIGNED.ipa
           python3 -B -I minimal-tools/strip_ipa.py build-output/ipa/Wraithgram-for-resign.ipa "$out" "${args[@]}"
           python3 -B -I minimal-tools/audit_ipa.py "$out" --unsigned "${args[@]}" > build-output/delivery/IPA-inventory.json
-          if zipinfo -1 "$out" | grep -q 'WM-Local-Telegram-API.json'; then
+          if zipinfo -1 "$out" | grep -F 'WM-Local-Telegram-API.json' >/dev/null; then
             echo 'Refusing a bundle that already contains personal configuration.'
             exit 1
           fi
@@ -195,7 +227,7 @@ jobs:
           printf 'source_commit=%s\nxcode=27.2 (27B52)\nbazel=9.2.0\nunsigned=true\n' "$GITHUB_SHA" > build-output/delivery/build-info.txt
       - name: Check cache size before saving
         id: cache-size
-        if: inputs.smoke_test == false
+        if: inputs.smoke_test == false && inputs.enable_bazel_cache
         run: |
           set -euo pipefail
           usage="$(du -sk "${RUNNER_TEMP}/wm-bazel-cache" | cut -f1)"
@@ -203,7 +235,7 @@ jobs:
             echo 'within_bound=true' >> "$GITHUB_OUTPUT"
           fi
       - name: Save public Bazel cache
-        if: inputs.smoke_test == false && steps.cache-size.outputs.within_bound == 'true'
+        if: inputs.smoke_test == false && inputs.enable_bazel_cache && steps.cache-size.outputs.within_bound == 'true'
         uses: actions/cache/save@2c8a9bd7457de244a408f35966fab2fb45fda9c8
         with:
           path: ${{ runner.temp }}/wm-bazel-cache
@@ -215,4 +247,3 @@ jobs:
           path: source/build-output/delivery/
           retention-days: 1
           if-no-files-found: error
-
