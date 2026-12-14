@@ -1,4 +1,4 @@
-name: Wraithgram Minimal - local activation
+name: Wraithgram Minimal - standalone diagnostics
 on:
   workflow_dispatch:
     inputs:
@@ -15,7 +15,7 @@ on:
         description: Positive integer, increase for each update
         required: true
         type: string
-        default: '1'
+        default: '2'
       include_extensions:
         description: Include app extensions (each needs appropriate local profiles)
         type: boolean
@@ -32,7 +32,7 @@ permissions:
   contents: read
 jobs:
   build:
-    if: github.event.repository.private == false && (inputs.smoke_test || inputs.accept_public_artifact) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.event.repository.private == false && (inputs.smoke_test || inputs.accept_public_artifact) && github.ref == 'refs/heads/standalone-diagnostic' && inputs.include_extensions == false && inputs.enable_bazel_cache == false
     runs-on: xcode-27
     timeout-minutes: 350
     concurrency:
@@ -63,6 +63,9 @@ jobs:
           echo '260b1795e203a8e56d1c94179f052c691cd02d2b24a5683a32f42fe3bc81c33e  Wraithgram-Local-API.patch' | shasum -a 256 -c -
           git -C source apply --check ../Wraithgram-Local-API.patch
           git -C source apply ../Wraithgram-Local-API.patch
+          echo 'eb28dbb0c4d71ec413bfbd25aabd9e3e029620c6c836d4c318856abec4c20662  Wraithgram-Standalone-Diagnostic.patch' | shasum -a 256 -c -
+          git -C source apply --check ../Wraithgram-Standalone-Diagnostic.patch
+          git -C source apply ../Wraithgram-Standalone-Diagnostic.patch
       - name: Check the source lock and toolchain
         shell: bash
         run: |
@@ -243,7 +246,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: inputs.smoke_test == false
         with:
-          name: Wraithgram-Minimal-UNSIGNED-TEMPLATE
+          name: Wraithgram-Standalone-Diagnostic-UNSIGNED-TEMPLATE
           path: source/build-output/delivery/
           retention-days: 1
           if-no-files-found: error
